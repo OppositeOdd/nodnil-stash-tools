@@ -29,7 +29,8 @@ from funscript_utils import (
     query_interactive_scenes,
     merge_funscripts,
     load_plugin_settings,
-    deduplicate_axis_scripts
+    deduplicate_axis_scripts,
+    resolve_scene_file_info
 )
 
 sys.path.insert(
@@ -1112,6 +1113,120 @@ def batch_unmerge_scenes(server_connection: Dict, settings: Dict):
     log("=" * 60)
 
 
+def _resolve_target_base_path(scene_id: str, variant: str, server_connection: Dict):
+    """
+    Resolve a scene's base_path, optionally shifted to a named variant's
+    suffix. Always re-derives the video path from scene_id server-side -
+    never trusts a client-supplied filesystem path.
+
+    Returns (base_path, error_message). base_path is None on error.
+    """
+    file_info = resolve_scene_file_info(scene_id, server_connection)
+    if not file_info:
+        return None, "Scene not found or has no video file"
+
+    base_path = os.path.splitext(file_info['path'])[0]
+
+    if not variant or variant == 'default':
+        return base_path, None
+
+    directory = os.path.dirname(base_path)
+    base_name = os.path.basename(base_path)
+    variants, _axes = find_script_variants_and_axes(directory, base_name)
+
+    variant_data = variants.get(variant)
+    if not variant_data:
+        return None, f"Variant not found: {variant}"
+
+    return base_path + variant_data['suffix'], None
+
+
+def merge_scene(scene_id: str, variant: str, settings: Dict, server_connection: Dict):
+    """Merge a single scene's (optionally a specific variant's) funscripts on demand."""
+    target_base, error = _resolve_target_base_path(scene_id, variant, server_connection)
+    if error:
+        return None, error
+
+    try:
+        merged = process_scene(scene_id, target_base, settings)
+    except Exception as e:
+        return None, f"Merge failed: {e}"
+
+    return {"merged": bool(merged)}, None
+
+
+def split_scene(scene_id: str, variant: str, settings: Dict, server_connection: Dict):
+    """Split a single scene's (optionally a specific variant's) merged funscript on demand."""
+    if not settings.get('enableUnmerge', False):
+        return None, "Splitting is disabled - enable 'Enable Script Unmerging' in FunscriptMerger settings first"
+
+    target_base, error = _resolve_target_base_path(scene_id, variant, server_connection)
+    if error:
+        return None, error
+
+    try:
+        split = unmerge_scene(scene_id, target_base, settings)
+    except Exception as e:
+        return None, f"Split failed: {e}"
+
+    return {"split": bool(split)}, None
+
+
+def set_active_variant(scene_id: str, variant: str, server_connection: Dict):
+    """
+    Make `variant` the one served at {base}.funscript (Stash's native
+    /scene/{id}/funscript route and any hardware device both always read
+    that literal path). Implemented as a swap, not an overwrite, so it's
+    reversible - running it again on the same pair toggles back. Axis files
+    are untouched; they're shared across variants, not per-variant.
+    """
+    if not variant:
+        return None, "Missing 'variant' argument"
+
+    file_info = resolve_scene_file_info(scene_id, server_connection)
+    if not file_info:
+        return None, "Scene not found or has no video file"
+
+    base_path = os.path.splitext(file_info['path'])[0]
+    directory = os.path.dirname(base_path)
+    base_name = os.path.basename(base_path)
+    variants, _axes = find_script_variants_and_axes(directory, base_name)
+
+    if variant == 'default':
+        return {"activeVariant": "default"}, None
+
+    target_data = variants.get(variant)
+    if not target_data:
+        return None, f"Variant not found: {variant}"
+
+    default_data = variants.get('default')
+    default_path = f"{base_path}.funscript"
+    target_path = target_data['path']
+
+    if not default_data:
+        # Nothing currently occupies the canonical path - just promote the target.
+        try:
+            shutil.move(target_path, default_path)
+        except (OSError, IOError) as e:
+            return None, f"Failed to activate variant: {e}"
+        return {"activeVariant": variant}, None
+
+    tmp_path = f"{default_path}.swaptmp"
+    try:
+        shutil.move(default_path, tmp_path)
+        shutil.move(target_path, default_path)
+        shutil.move(tmp_path, target_path)
+    except (OSError, IOError) as e:
+        if os.path.exists(tmp_path) and not os.path.exists(default_path):
+            try:
+                shutil.move(tmp_path, default_path)
+            except (OSError, IOError):
+                pass
+        return None, f"Failed to swap variant files: {e}"
+
+    return {"activeVariant": variant}, None
+
+
 def main():
     """Main entry point for funscript merger."""
     try:
@@ -1140,6 +1255,15 @@ def main():
                 "output": "Batch unmerge completed",
                 "error": None
             })
+        elif mode == 'merge_scene':
+            output, error = merge_scene(args.get('sceneId'), args.get('variant'), settings, server_connection)
+            write_stdout({"output": output, "error": error})
+        elif mode == 'split_scene':
+            output, error = split_scene(args.get('sceneId'), args.get('variant'), settings, server_connection)
+            write_stdout({"output": output, "error": error})
+        elif mode == 'set_active_variant':
+            output, error = set_active_variant(args.get('sceneId'), args.get('variant'), server_connection)
+            write_stdout({"output": output, "error": error})
         else:
             write_stdout({
                 "output": None,

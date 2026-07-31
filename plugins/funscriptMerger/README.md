@@ -54,9 +54,23 @@ Merges multi-axis funscripts into single v1.1 or v2.0 format.
 
 ## Usage
 
-**Run Task:**
+**Run Task (batch, all scenes):**
 1. Tasks → "Batch generate merged funscripts"
 2. Processes all scenes with multi-axis scripts
+
+**Per-scene, on demand (via `funscriptSceneTab`, or any plugin calling `runPluginOperation`):**
+- `merge_scene` — `{ sceneId, variant? }` calls the same `process_scene()` the
+  batch task uses, but for one scene (optionally one named variant) instead of
+  looping every interactive scene
+- `split_scene` — `{ sceneId, variant? }`, same idea for unmerging; still
+  gated on `enableUnmerge`
+- `set_active_variant` — `{ sceneId, variant }` swaps a named variant into
+  `{base}.funscript` (the file Stash's native route / any hardware device
+  reads) and the previous default into that variant's old slot — a reversible
+  swap, not an overwrite
+
+All three re-derive the scene's video path from `sceneId` via GraphQL; none
+accept a client-supplied filesystem path.
 
 **Supported Files:**
 - `.funscript`, `L0`, `Stroke`
@@ -111,7 +125,7 @@ Note: any other {name}.*.funscript will be left alone and unchanged, it is safe 
 ## Roadmap
 
 - [ ] Support for additional axis i.e valve/suck (on hold until funlib/MFP adds support)
-- [ ] Scene based on the fly merging via Stash UI 
+- [x] Scene based on the fly merging via Stash UI — via `merge_scene`/`split_scene`/`set_active_variant`, see Usage above
 - [-] Compatibility with [StashInteractiveTools](https://github.com/xtc1337/StashInteractiveTools) plugin (in progress)
 
 ## Related Plugins
