@@ -1,20 +1,51 @@
 # Funscript Scene Tab
 
-Adds a "Funscripts" tab to scene pages displaying full heatmap and statistics.
+Adds a "Funscripts" tab to scene pages: view per-file stats and metadata,
+edit metadata, switch which variant is served to devices, merge/split/download
+any funscript belonging to the scene, and regenerate its heatmap on demand.
 
 ## Features
 
-- Custom tab in scene navigation
-- Full heatmap image display
-- Statistics table: actions, duration, speeds per axis
-- Auto-updates when navigating scenes
-- Graceful failure if heatmap missing
+- Custom tab in scene navigation, built on Stash's real `PluginApi.patch`
+  extension seam (`ScenePage.Tabs`/`ScenePage.TabContent`) — no DOM polling
+- Tables of every funscript file found for the scene, grouped as
+  **variants** (the default/served file plus any named alternates),
+  **axis scripts** (secondary motion channels), and — when
+  `funscriptMerger`'s `fileHandlingMode` setting has archived them —
+  **original (unmerged) scripts** under `originalFunscripts/`, read-only
+- Duration/action count/max/avg speed computed directly from each file
+- View and edit each file's embedded metadata (title, creator, description,
+  performers, tags, chapters, bookmarks, etc.) — unknown/non-standard fields
+  round-trip untouched
+- Per-file download button (works for axis/variant files too, unlike Stash's
+  native `/scene/{id}/funscript` route which only serves the primary file)
+- **Set Active** on any variant — swaps it into `{base}.funscript`, the file
+  Stash's native route and any hardware device actually reads, so this is
+  how you choose which version gets played/served
+- **Merge**/**Split** a variant's funscripts on demand, without waiting for
+  the `funscriptMerger` batch task
+- Full heatmap image display, with a **Regenerate Heatmap** button
+  (`alternateHeatmaps`, optional — the rest of the tab works without it)
 
 ## Requirements
 
-- **funUtil** plugin (dependency)
-- **alternateHeatmaps** plugin (generates heatmaps)
+- **funUtil** plugin (dependency; also provides the Python backend for viewing/metadata)
+- **funscriptMerger** plugin (optional — only needed for Merge/Split/Set Active buttons)
+- **alternateHeatmaps** plugin (optional — only used for the heatmap image/regenerate button)
 - Stash
+
+## Building
+
+This plugin's JS is authored in JSX and bundled with esbuild — `funscriptSceneTab.js`
+is a build artifact, not hand-edited directly.
+
+```bash
+npm install
+npm run build
+```
+
+Run this after any change under `src/`, and commit the regenerated
+`funscriptSceneTab.js` — Stash serves it as-is with no build step of its own.
 
 ## Installation
 
@@ -24,7 +55,7 @@ Adds a "Funscripts" tab to scene pages displaying full heatmap and statistics.
 3. Install **Funscript Scene Tab** (dependencies install automatically)
 
 **Manual:**
-1. Install **funUtil** and **alternateHeatmaps** first
+1. Install **funUtil** first
 2. Copy `funscriptSceneTab` folder to plugins directory
 3. Reload plugins
 
@@ -32,89 +63,59 @@ Adds a "Funscripts" tab to scene pages displaying full heatmap and statistics.
 
 1. Open scene page
 2. Click **Funscripts** tab
-3. View heatmap and stats
-
-**If "No heatmap available":**
-- Run alternateHeatmaps → Generate Heatmaps task (optionally generate merged funscripts first to save time)
-- Process the scene
-- Refresh page
-
-## Tab Contents
-
-**Heatmap Image:**
-- Multi-axis visualization
-- All detected axes displayed
-- Chapters shown if enabled during generation
-
-**Statistics Table:**
-- Axis name
-- Total actions
-- Duration
-- Max speed
-- Average speed
+3. View per-file stats and download any file
 
 ## Troubleshooting
 
 **Tab doesn't appear:**
-- Verify on scene page (`/scenes/###`)
 - Check funUtil loaded (Settings → Plugins)
 - Check browser console
 
-**No heatmap:**
-- Run alternateHeatmaps task
-- Verify funscripts exist
-- Check `funUtil/assets/heatmaps/` directory
+**"No funscript files found for this scene":**
+- Confirm a `.funscript` file exists next to the video file (same basename)
 
-**Empty statistics:**
-- Regenerate heatmaps with latest alternateHeatmaps
-- Stats parsed from SVG text elements, ensure heatmaps were created successfully in funUtil/assets/heatmaps/{sceneOHash}.svg and {sceneOHash}_full.svg
+**Heatmap image missing:**
+- Optional — run alternateHeatmaps' Generate Heatmaps task if you want it;
+  stats/download work regardless
 
 ## Technical Details
 
 ### Tab Integration
 
-The plugin injects a new tab into Stash's scene navigation:
+Registered via `PluginApi.patch.before` on Stash's own tab container seams:
 
-```html
-<div class="nav-item">
-  <a href="#" class="nav-link"
-     data-rb-event-key="scene-funscripts-panel"
-     role="tab">
-    Funscripts
-  </a>
-</div>
+```js
+PluginApi.patch.before("ScenePage.Tabs", (props) => [{ children: <>...</> }]);
+PluginApi.patch.before("ScenePage.TabContent", (props) => [{ children: <>...</> }]);
 ```
 
-### Panel Structure
+`props.scene` is provided directly by Stash — no URL parsing or polling.
 
-Tab content is created dynamically:
+### Data Loading & Actions
 
-```html
-<div id="scene-funscripts-panel"
-     class="tab-pane active show"
-     role="tabpanel">
-  <div class="funscripts-panel-content">
-    <img src="..." class="full-heatmap-image"/>
-    <table class="funscript-stats-table">...</table>
-  </div>
-</div>
-```
+All calls go through the synchronous `runPluginOperation` path (not the async
+job-queue `runPluginTask` path), split across the plugin that owns each piece
+of logic:
 
-### Stats Parsing
+- `funUtil`: `get_scene_funscripts` (enumerate + stats + metadata for every
+  variant/axis/original file), `get_funscript_content` (base64 download),
+  `set_funscript_metadata` (overwrite a file's `metadata` object only)
+- `funscriptMerger`: `merge_scene`, `split_scene` (both take an optional
+  `variant`), `set_active_variant` (swaps a variant into `{base}.funscript` —
+  reversible, not an overwrite)
+- `alternateHeatmaps`: `regenerate_scene` (always overwrites, unlike the
+  batch task which skips scenes that already have a heatmap)
 
-Stats are extracted from SVG structure:
-
-1. Find axis groups: `g[transform^="translate"]`
-2. Extract axis name: `text[font-size="250%"]`
-3. Parse stat pairs: `text[text-anchor="end"]` elements
-4. Build data structure: `{axis, Actions, Duration, MaxSpeed, AvgSpeed}`
+Every mode re-derives the on-disk path from the scene ID server-side; none of
+them trust a client-supplied filesystem path — `set_funscript_metadata`,
+`get_funscript_content` etc. take a `group` (`variant`/`axis`) + `key` and
+re-resolve the actual file from that.
 
 ## Future Enhancements
 
+- [ ] Point-level action editing (interactive timeline)
 - [ ] Export stats to CSV/JSON
-- [ ] Side-by-side comparison of multiple versions / Integrate with the [StashInteractiveTools](https://github.com/xtc1337/StashInteractiveTools) plugin by xtc1337
-- [ ] Direct funscript file viewer/editor. (partially complete, added a lighthouse function)
-- [ ] MFP controller via stash
+- [ ] Preview a merge/split result before committing it to disk
 
 ## License
 

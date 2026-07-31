@@ -75,6 +75,38 @@
   background: rgba(255, 255, 255, 0.2);
 }
 
+.funscript-toolbar {
+  display: flex;
+  gap: 8px;
+  padding: 0 20px 20px;
+}
+
+.funscript-popout-overlay {
+  position: fixed;
+  z-index: 9500;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  background-color: rgba(0, 0, 0, 0.85);
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding: 30px;
+}
+
+.funscript-popout-content {
+  position: relative;
+  width: 100%;
+  max-width: 1400px;
+  height: 100%;
+  max-height: 95vh;
+  overflow-y: auto;
+  background: #1e1e1e;
+  border-radius: 8px;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.6);
+}
+
 .funscript-stats-table {
   width: 100%;
   border-collapse: collapse;
@@ -117,5 +149,56 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* In the popout, there's room to show the full filename (needed to tell
+   variants apart when the distinguishing suffix would otherwise get
+   truncated) - the regular in-tab table keeps the compact single-line look. */
+.funscript-popout-content .funscript-stats-table td.filename {
+  overflow: visible;
+  white-space: normal;
+  word-break: break-word;
+}
+
+.funscript-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.funscript-script-table {
+  margin-bottom: 24px;
+}
+
+.funscript-originals-toggle {
+  margin-bottom: 16px;
+}
+
+.funscript-metadata-editor {
+  background: rgba(0, 0, 0, 0.3);
+  border-radius: 4px;
+  padding: 20px;
+}
+
+.funscript-metadata-editor .form-group {
+  margin-bottom: 14px;
+}
+
+.funscript-metadata-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.funscript-metadata-row .form-control {
+  flex: 1;
+}
+
+.funscript-metadata-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 16px;
 }
 

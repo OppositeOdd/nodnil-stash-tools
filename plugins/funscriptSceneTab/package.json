@@ -1,0 +1,13 @@
+{
+  "name": "funscript-scene-tab",
+  "private": true,
+  "version": "0.3.0",
+  "description": "Build tooling for the FunscriptSceneTab Stash UI plugin (JSX bundled to a plain script the Stash plugin loader serves as-is).",
+  "scripts": {
+    "build": "esbuild src/index.jsx --bundle --outfile=funscriptSceneTab.js --format=iife --jsx=transform --jsx-factory=React.createElement --jsx-fragment=React.Fragment --alias:react=./src/react-shim.js --alias:react-dom=./src/react-dom-shim.js --alias:react-bootstrap=./src/react-bootstrap-shim.js",
+    "watch": "npm run build -- --watch"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.0"
+  }
+}
