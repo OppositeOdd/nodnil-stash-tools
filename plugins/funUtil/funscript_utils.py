@@ -550,6 +550,85 @@ def query_interactive_scenes(server_url: str, cookies: Dict = None, filter_has_f
         return []
 
 
+def resolve_scene_file_info(scene_id: str, server_connection: Dict) -> Optional[Dict[str, Optional[str]]]:
+    """
+    Resolve a single scene's video file path (and oshash) via Stash's GraphQL API.
+
+    Used by per-scene operations (invoked via runPluginOperation) so that the
+    on-disk path is always derived server-side from a scene_id, never trusted
+    from a client-supplied filesystem path.
+
+    Args:
+        scene_id: Stash scene ID
+        server_connection: Stash server connection info dict (see load_plugin_settings)
+
+    Returns:
+        {"path": str, "oshash": str|None}, or None if the scene/file wasn't found
+    """
+    try:
+        import requests
+    except ImportError:
+        log("Error: requests module not available for resolve_scene_file_info")
+        return None
+
+    scheme = server_connection.get('Scheme', 'http')
+    host = server_connection.get('Host', 'localhost')
+    port = server_connection.get('Port', 9999)
+    session_cookie = server_connection.get('SessionCookie', {})
+
+    cookies = None
+    if session_cookie and session_cookie.get('Name') and session_cookie.get('Value'):
+        cookies = {session_cookie['Name']: session_cookie['Value']}
+
+    server_url = f"{scheme}://{host}:{port}/graphql"
+
+    query = """
+    query FindScene($id: ID!) {
+        findScene(id: $id) {
+            files {
+                path
+                fingerprints {
+                    type
+                    value
+                }
+            }
+        }
+    }
+    """
+
+    try:
+        response = requests.post(
+            server_url,
+            json={"query": query, "variables": {"id": scene_id}},
+            headers={"Content-Type": "application/json"},
+            cookies=cookies,
+            timeout=10
+        )
+        response.raise_for_status()
+        data = response.json()
+
+        if 'errors' in data:
+            log(f"GraphQL errors resolving scene {scene_id}: {data['errors']}")
+            return None
+
+        files = data.get('data', {}).get('findScene', {}).get('files') or []
+        if not files:
+            return None
+
+        file = files[0]
+        oshash = None
+        for fp in file.get('fingerprints', []):
+            if fp.get('type') == 'oshash':
+                oshash = fp.get('value')
+                break
+
+        return {"path": file['path'], "oshash": oshash.lower() if oshash else None}
+
+    except (requests.RequestException, ValueError, KeyError) as e:
+        log(f"Error resolving path for scene {scene_id}: {e}")
+        return None
+
+
 def merge_funscripts(scripts: Dict[str, Dict], target_version: str = '1.1') -> Dict:
     """
     Merge multiple funscript files into v1.1 or v2.0 format using funlib_py.
