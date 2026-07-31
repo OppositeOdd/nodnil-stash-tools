@@ -44,7 +44,8 @@ const dir = FunUtil.getDirectory('/path/to/video.mp4');
 // API calls
 const result = await FunUtil.callStashGQL(query, variables);
 const config = await FunUtil.getPluginConfig('pluginId', defaults);
-const result = await FunUtil.callPythonPlugin('pluginId', 'task', args);
+const result = await FunUtil.callPythonPlugin('pluginId', 'task', args); // async, job-queue (runPluginTask)
+const result = await FunUtil.callPluginOperation('pluginId', args); // sync, blocking (runPluginOperation)
 
 // Initialization
 FunUtil.waitForStashLibrary(initFunction);
@@ -75,9 +76,37 @@ from funscript_utils import find_funscript_paths, merge_funscripts
 from funlib_py import Funscript
 ```
 
-### Python Backend (Deprecated)
+### Python Backend
 
-The `funUtil.py` RPC backend has been removed. Use `funscript_utils.py` for Python plugins.
+The old `funUtil.py` RPC backend has been removed — use `funscript_utils.py` as an
+importable library for Python plugins (`sys.path.insert` + `from funscript_utils import ...`).
+
+`funUtil` does have its own runnable entrypoint now, `funUtil_server.py`, but it's
+narrowly scoped: it only serves synchronous per-scene read operations invoked via
+`FunUtil.callPluginOperation` (see above), for plugins that need scene-scoped
+funscript data back in the same request rather than through the async
+`runPluginTask` job-queue path. It is not a general-purpose RPC backend.
+
+Modes currently supported:
+- `get_scene_funscripts` — `{ sceneId }` → `{ variants, axes, originals: { variants, axes } }`,
+  each a map of key → `{ filename, kind, version, channels, stats, metadata }`.
+  `variants` is every default/named-alternate script; `axes` is shared secondary
+  motion channels; `originals` is whatever `funscriptMerger` archived under
+  `originalFunscripts/` (only present if that folder exists), read-only.
+- `get_funscript_content` — `{ sceneId, group, key }` → base64-encoded raw
+  content of that file, for client-side download. `group` is one of
+  `variant`/`axis`/`original_variant`/`original_axis`.
+- `set_funscript_metadata` — `{ sceneId, group, key, metadata }` → overwrites
+  just that file's `metadata` object (actions/channels/version untouched) and
+  returns the updated entry. Rejects `original_*` groups (read-only).
+
+All three re-derive the on-disk path from `sceneId` via GraphQL
+(`resolve_scene_file_info`) plus the same `group`/`key` enumeration — none of
+them accept a client-supplied filesystem path.
+
+`funscriptMerger` and `alternateHeatmaps` expose their own scene-scoped sync
+operations the same way (`merge_scene`/`split_scene`/`set_active_variant` and
+`regenerate_scene` respectively) — see their READMEs.
 
 ## Dependent Plugins
 

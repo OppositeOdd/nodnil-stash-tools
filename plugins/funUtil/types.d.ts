@@ -23,6 +23,14 @@ interface FunUtilAPI {
   callStashGQL(query: string, variables?: any): Promise<any>;
   getPluginConfig(pluginId: string, defaults: any): Promise<any>;
   callPythonPlugin(pluginId: string, taskName: string, args: any[]): Promise<any>;
+  callPluginOperation(pluginId: string, args: any): Promise<any>;
+  getSceneFunscripts(sceneId: string): Promise<any>;
+  getFunscriptContent(sceneId: string, group: string, key: string): Promise<any>;
+  setFunscriptMetadata(sceneId: string, group: string, key: string, metadata: any): Promise<any>;
+  mergeScene(sceneId: string, variant?: string | null): Promise<any>;
+  splitScene(sceneId: string, variant?: string | null): Promise<any>;
+  setActiveVariant(sceneId: string, variant: string): Promise<any>;
+  regenerateSceneHeatmap(sceneId: string): Promise<any>;
   waitForStashLibrary(callback: () => void): void;
   fetchSceneData(sceneId: string): Promise<any>;
   getCurrentSceneId(): string | null;

@@ -12,7 +12,7 @@ console.log('[FunUtil] ========== SCRIPT FILE EXECUTING ==========');
  * - Common utilities (heatmap URLs, file checking)
  */
 
-console.log('[FunUtil] Loading Funscript Utilities Library v0.1.0');
+console.log('[FunUtil] Loading Funscript Utilities Library v0.2.0');
 
 (function() {
   'use strict';
@@ -51,7 +51,7 @@ console.log('[FunUtil] Loading Funscript Utilities Library v0.1.0');
   }
 
   /**
-   * Call a Python plugin task
+   * Call a Python plugin task (async, job-queue backed - runPluginTask)
    */
   async function callPythonPlugin(pluginId, taskName, args) {
     try {
@@ -61,6 +61,64 @@ console.log('[FunUtil] Loading Funscript Utilities Library v0.1.0');
       console.error(`[FunUtil] Python plugin call failed (${pluginId}.${taskName}):`, error);
       return { success: false, error: error.message };
     }
+  }
+
+  /**
+   * Call a Python plugin operation (synchronous - runPluginOperation).
+   * Unlike callPythonPlugin/runPluginTask, this blocks until the plugin's
+   * process exits and returns its "output" value directly in the same
+   * GraphQL response. If the plugin sets an "error", Stash raises it as a
+   * GraphQL error, so callers should wrap this in try/catch.
+   */
+  async function callPluginOperation(pluginId, args) {
+    const mutation = `
+      mutation RunPluginOperation($plugin_id: ID!, $args: Map) {
+        runPluginOperation(plugin_id: $plugin_id, args: $args)
+      }
+    `;
+    const data = await callStashGQL(mutation, { plugin_id: pluginId, args });
+    return data?.runPluginOperation;
+  }
+
+  // ============================
+  // Per-Scene Funscript Operations
+  // (thin wrappers over callPluginOperation, so the plugin-id/mode contract
+  // for each operation lives in one place rather than scattered across UI code)
+  // ============================
+
+  /** Enumerate a scene's funscript files (variants/axes/originals) with stats+metadata. funUtil. */
+  async function getSceneFunscripts(sceneId) {
+    return callPluginOperation('funUtil', { mode: 'get_scene_funscripts', sceneId });
+  }
+
+  /** Get a specific funscript file's raw content (base64) for download. funUtil. */
+  async function getFunscriptContent(sceneId, group, key) {
+    return callPluginOperation('funUtil', { mode: 'get_funscript_content', sceneId, group, key });
+  }
+
+  /** Overwrite a specific funscript file's metadata object (actions untouched). funUtil. */
+  async function setFunscriptMetadata(sceneId, group, key, metadata) {
+    return callPluginOperation('funUtil', { mode: 'set_funscript_metadata', sceneId, group, key, metadata });
+  }
+
+  /** Merge a scene's (optionally one variant's) funscripts on demand. funscriptMerger. */
+  async function mergeScene(sceneId, variant) {
+    return callPluginOperation('funscriptMerger', { mode: 'merge_scene', sceneId, variant });
+  }
+
+  /** Split a scene's (optionally one variant's) merged funscript back into v1.0 files. funscriptMerger. */
+  async function splitScene(sceneId, variant) {
+    return callPluginOperation('funscriptMerger', { mode: 'split_scene', sceneId, variant });
+  }
+
+  /** Make `variant` the one served at {base}.funscript (swap, reversible). funscriptMerger. */
+  async function setActiveVariant(sceneId, variant) {
+    return callPluginOperation('funscriptMerger', { mode: 'set_active_variant', sceneId, variant });
+  }
+
+  /** Regenerate this scene's heatmap SVGs on demand, overwriting any existing ones. alternateHeatmaps. */
+  async function regenerateSceneHeatmap(sceneId) {
+    return callPluginOperation('alternateHeatmaps', { mode: 'regenerate_scene', sceneId });
   }
 
   /**
@@ -216,8 +274,18 @@ console.log('[FunUtil] Loading Funscript Utilities Library v0.1.0');
     callStashGQL,
     getPluginConfig,
     callPythonPlugin,
+    callPluginOperation,
     fetchSceneData,
     getCurrentSceneId,
+
+    // Per-scene funscript operations
+    getSceneFunscripts,
+    getFunscriptContent,
+    setFunscriptMetadata,
+    mergeScene,
+    splitScene,
+    setActiveVariant,
+    regenerateSceneHeatmap,
 
     // Heatmap utilities
     getHeatmapUrl,
@@ -233,7 +301,7 @@ console.log('[FunUtil] Loading Funscript Utilities Library v0.1.0');
     waitForStashLibrary,
 
     // Version
-    version: '0.1.0'
+    version: '0.2.0'
   };
 
   console.log('[FunUtil] ✓ Utilities loaded');
