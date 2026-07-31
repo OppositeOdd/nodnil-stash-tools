@@ -1,0 +1,7 @@
+name: Funscript Metadata
+
+sceneByFragment:
+  action: script
+  script:
+    - python
+    - funscript_metadata.py
