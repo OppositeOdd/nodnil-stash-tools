@@ -2,7 +2,7 @@ from typing import List, Optional, Dict, Any, Callable, Union, TYPE_CHECKING
 import random
 
 if TYPE_CHECKING:
-    from . import FunAction, Funscript
+    from . import FunAction, FunChapter, Funscript
     from .types import ms
 
 from . import FunAction
@@ -39,6 +39,9 @@ class SvgOptions:
         self.durationMs: 'ms' = kwargs.get('durationMs', 0)
         self.showChapters: bool = kwargs.get('showChapters', False)
         self.chapterHeight: float = kwargs.get('chapterHeight', 10)
+        # When True, chapters whose time ranges overlap are stacked into
+        # separate rows instead of drawing on top of each other.
+        self.chapterLayers: bool = kwargs.get('chapterLayers', True)
 
 
 # y between one axis G and the next
@@ -49,6 +52,8 @@ SPACING_BETWEEN_FUNSCRIPTS = 4
 SVG_PADDING = 0
 
 HANDY_ICON = '☞'
+
+CHAPTER_COLORS = ['#FF6B6B', '#4ECDC4', '#45B7D1', '#FFA07A', '#98D8C8', '#F7DC6F', '#BB8FCE', '#85C1E2']
 
 svgDefaultOptions = SvgOptions(
     title=None,
@@ -73,6 +78,7 @@ svgDefaultOptions = SvgOptions(
     durationMs=0,
     showChapters=False,
     chapterHeight=10,
+    chapterLayers=True,
 )
 
 isBrowser = False
@@ -83,6 +89,20 @@ def textToSvgLength(text: str, font: str) -> float:
         return 0
     # In browser environment, would use canvas measureText
     return 0
+
+
+def measure_text(text: str, font_size_px: float, font_family: str = '') -> float:
+    """
+    Estimates rendered text width. Real measurement (textToSvgLength) only
+    works with a browser canvas, which is never available in this
+    server-side/headless renderer - so this always falls back to the same
+    heuristic the upstream funlib TS chapter renderer uses for the same
+    reason: ~0.55 of the font size per character.
+    """
+    if not text:
+        return 0
+    measured = textToSvgLength(text, f"{font_size_px}px {font_family}")
+    return measured or len(text) * font_size_px * 0.55
 
 
 def textToSvgText(text: str) -> str:
@@ -109,19 +129,155 @@ def textToSvgText(text: str) -> str:
     return result
 
 
-def truncateTextWithEllipsis(text: str, maxWidth: float, font: str) -> str:
+def truncateTextWithEllipsis(text: str, maxWidth: float, font_size_px: float, font_family: str = '') -> str:
     """
-    Truncates text with ellipsis to fit within the specified width.
-    Uses a simple while loop to iteratively remove characters until the text fits.
+    Truncates text with ellipsis to fit within the specified width, using
+    measure_text's heuristic width estimate (see its docstring for why).
     """
     if not text:
         return text
-    if textToSvgLength(text, font) <= maxWidth:
+    if measure_text(text, font_size_px, font_family) <= maxWidth:
         return text
 
-    while text and textToSvgLength(text + '…', font) > maxWidth:
+    while text and measure_text(text + '…', font_size_px, font_family) > maxWidth:
         text = text[:-1]
     return text + '…'
+
+
+def chapterIndexToColor(index: int) -> str:
+    return CHAPTER_COLORS[index % len(CHAPTER_COLORS)]
+
+
+def layerChapters(chapters: List['FunChapter']) -> List[Dict[str, Any]]:
+    """
+    Greedily assigns each chapter to the lowest-numbered layer whose most
+    recently placed chapter doesn't overlap it in time, so that
+    time-overlapping chapters render as stacked rows instead of drawing on
+    top of each other. Direct port of funlib's layerChapters (svg.ts).
+    """
+    last_layer_chapters: Dict[int, 'FunChapter'] = {}
+    result = []
+    for chapter in chapters:
+        layer = 0
+        while layer in last_layer_chapters and last_layer_chapters[layer].endAt > chapter.startAt:
+            layer += 1
+        last_layer_chapters[layer] = chapter
+        result.append({'layer': layer, 'chapter': chapter})
+    return result
+
+
+def getChapterBarHeight(
+    chapters: List['FunChapter'],
+    chapterHeight: float,
+    chapterLayers: bool,
+    showChapters: bool,
+) -> float:
+    """Height needed for the chapter bar, based on how many layers its chapters need."""
+    if not showChapters or not chapters:
+        return 0
+
+    layered = layerChapters(chapters) if chapterLayers else [{'layer': 0, 'chapter': c} for c in chapters]
+    max_layer = max([0] + [c['layer'] for c in layered])
+    return (max_layer + 1) * chapterHeight
+
+
+def renderChapters(
+    chapters: List['FunChapter'],
+    ops: SvgOptions,
+    chapterBarHeight: float,
+) -> List[str]:
+    """
+    Renders a set of chapters as rounded-rect bars (stacked into layers when
+    time ranges overlap) with a name label truncated to fit its own
+    segment's width. Direct port of funlib's renderChapters (svg.ts), with
+    real text-width measurement replaced by measure_text's heuristic.
+
+    Takes `chapters` directly rather than pulling them off a Funscript,
+    since Funscript.clone()/.normalize() (called on the script before this
+    is invoked - see toSvgElement) silently drops metadata.chapters.
+    """
+    if not ops.showChapters or not chapters or chapterBarHeight <= 0:
+        return []
+
+    def round_val(x: float) -> float:
+        return round(x, 2)
+
+    iconSpacing = 0 if ops.iconWidth == 0 else ops.iconSpacing
+    graphStart = ops.iconWidth + iconSpacing
+    graphWidth = ops.width - graphStart
+    durationMs = ops.durationMs
+
+    cornerRadius = min(4, ops.chapterHeight / 2)
+    # Based on chapterHeight, not titleHeight: the compact 'overlay' heatmap
+    # config has titleHeight=0 (no title bar at all), which would make
+    # chapter labels render at 0px if derived from titleHeight instead.
+    # chapterHeight is always meaningful whenever chapters are shown.
+    chapterFontSize = round_val(ops.chapterHeight * 0.7)
+    fontSpec = ops.font
+
+    layered = layerChapters(chapters) if ops.chapterLayers else [{'layer': 0, 'chapter': c} for c in chapters]
+    max_layer = max([0] + [c['layer'] for c in layered])
+
+    clip_id = f"chapter-clip-{round_val(graphStart)}-{round_val(graphWidth)}-{round_val(chapterBarHeight)}"
+
+    lines: List[str] = [
+        '  <g class="funsvg-chapters">',
+        '    <defs>',
+        f'      <clipPath id="{clip_id}">',
+        f'        <rect x="{round_val(graphStart)}" y="0" width="{round_val(graphWidth)}" height="{round_val(chapterBarHeight)}" />',
+        '      </clipPath>',
+        '    </defs>',
+        f'    <g clip-path="url(#{clip_id})">',
+    ]
+
+    # Render layers from highest to lowest (layer 0 drawn last = on top)
+    for layer in range(max_layer, -1, -1):
+        chapters_in_layer = [c for c in layered if c['layer'] == layer]
+
+        for entry in chapters_in_layer:
+            chapter = entry['chapter']
+            chapter_index = chapters.index(chapter)
+            color = chapterIndexToColor(chapter_index)
+
+            x = round_val(graphStart + (chapter.startAt / durationMs) * graphWidth)
+            chapter_width = round_val(((chapter.endAt - chapter.startAt) / durationMs) * graphWidth)
+
+            y = round_val(chapterBarHeight - (layer + 1) * ops.chapterHeight)
+            rect_height = round_val(chapterBarHeight - y + cornerRadius)
+
+            safe_title = textToSvgText(chapter.name)
+            lines.append(
+                f'      <rect x="{x}" y="{y}" width="{chapter_width}" height="{rect_height}" '
+                f'rx="{round_val(cornerRadius)}" ry="{round_val(cornerRadius)}" fill="{color}" opacity="0.8">'
+                f'<title>{safe_title}</title></rect>'
+            )
+
+            min_width_for_text = chapterFontSize * 2
+            if chapter_width >= min_width_for_text:
+                text_x = round_val(x + chapter_width / 2)
+                text_y = round_val(y + ops.chapterHeight / 2 + chapterFontSize * 0.35)
+
+                max_label_width = chapter_width - 8
+                label = chapter.name or ''
+                if measure_text(label, chapterFontSize, fontSpec) > max_label_width:
+                    while label and measure_text(label, chapterFontSize, fontSpec) > max_label_width:
+                        label = label[:-1]
+                safe_label = textToSvgText(label)
+
+                if ops.halo:
+                    lines.append(
+                        f'      <text x="{text_x}" y="{text_y}" font-size="{chapterFontSize}px" font-weight="bold" '
+                        f'text-anchor="middle" stroke="white" opacity="0.5" paint-order="stroke fill markers" '
+                        f'stroke-width="3" stroke-dasharray="none" stroke-linejoin="round" fill="transparent"> {safe_label} </text>'
+                    )
+                lines.append(
+                    f'      <text x="{text_x}" y="{text_y}" font-size="{chapterFontSize}px" font-weight="bold" '
+                    f'text-anchor="middle" fill="black"> {safe_label} </text>'
+                )
+
+    lines.append('    </g>')
+    lines.append('  </g>')
+    return lines
 
 
 def toSvgLines(
@@ -278,6 +434,8 @@ def toSvgElement(scripts: Union['Funscript', List['Funscript']], ops: SvgOptions
     """
     Creates a complete SVG document containing multiple Funscripts arranged vertically.
     Each script and its axes are rendered as separate visual blocks with proper spacing.
+    Each primary script's chapter bar (if any) is reserved as extra height within
+    its own block, sized to however many overlap-layers its chapters need.
     """
     scripts = [scripts] if not isinstance(scripts, list) else scripts
     fullOps = SvgOptions(**{**vars(svgDefaultOptions), **{k: v for k, v in vars(ops).items() if v is not None}})
@@ -286,21 +444,8 @@ def toSvgElement(scripts: Union['Funscript', List['Funscript']], ops: SvgOptions
     def round_val(x: float) -> float:
         return round(x, 2)
 
-    # Check if any script has chapters and showChapters is enabled
-    firstScript = scripts[0]
-    hasChapters = (fullOps.showChapters and
-                   hasattr(firstScript, 'metadata') and
-                   firstScript.metadata and
-                   hasattr(firstScript.metadata, 'chapters') and
-                   firstScript.metadata.chapters and
-                   len(firstScript.metadata.chapters) > 0)
-    chapterOffset = fullOps.chapterHeight if hasChapters else 0
-    
-    # Chapters at top for full heatmaps (with title), at bottom for overlays (no title)
-    chaptersAtTop = fullOps.titleHeight > 0
-
     pieces = []
-    y = SVG_PADDING + (chapterOffset if chaptersAtTop else 0)
+    y = SVG_PADDING
 
     title_extra_height = [0]  # Use list to allow modification in closure
 
@@ -308,18 +453,28 @@ def toSvgElement(scripts: Union['Funscript', List['Funscript']], ops: SvgOptions
         title_extra_height[0] += fullOps.titleHeight
 
     for s in scripts:
+        # Capture chapters before clone()/normalize() below - that call
+        # chain silently drops metadata.chapters (a funlib_py bug, not
+        # something this rendering fix owns), so anything chapter-related
+        # must come from the original, pre-clone script reference.
+        chapters = s.metadata.chapters if s.metadata else []
+
         if fullOps.normalize:
             s = s.clone().normalize()
         durationMs = fullOps.durationMs or s.actualDuration * 1000
         fullOps.durationMs = durationMs
-        # Only show title for the first script
+
+        chapterBarHeight = getChapterBarHeight(chapters, fullOps.chapterHeight, fullOps.chapterLayers, fullOps.showChapters)
+
         pieces.append(toSvgG(s, fullOps, {
             'transform': f"translate({SVG_PADDING}, {y})",
             'onDoubleTitle': onDoubleTitle,
+            'chapterBarHeight': chapterBarHeight,
+            'chapters': chapters,
         }))
-        y += fullOps.height + title_extra_height[0] + SPACING_BETWEEN_AXES
+        y += fullOps.height + chapterBarHeight + title_extra_height[0] + SPACING_BETWEEN_AXES
         title_extra_height[0] = 0
-        
+
         # Only render secondary axes for full heatmaps (overlays should only show L0)
         if fullOps.titleHeight > 0:
             for a in s.listChannels:
@@ -327,6 +482,7 @@ def toSvgElement(scripts: Union['Funscript', List['Funscript']], ops: SvgOptions
                     'transform': f"translate({SVG_PADDING}, {y})",
                     'isSecondaryAxis': True,
                     'onDoubleTitle': onDoubleTitle,
+                    'chapterBarHeight': 0,
                 }))
                 y += fullOps.height + title_extra_height[0] + SPACING_BETWEEN_AXES
                 title_extra_height[0] = 0
@@ -334,81 +490,10 @@ def toSvgElement(scripts: Union['Funscript', List['Funscript']], ops: SvgOptions
     y -= SPACING_BETWEEN_FUNSCRIPTS
     y += SVG_PADDING
 
-    # Store chapter Y position
-    if chaptersAtTop:
-        chapterYPosition = SVG_PADDING  # Chapters at top for full heatmaps
-    else:
-        # For overlays, place chapters below the heatmap content
-        chapterYPosition = y    # Generate chapter bar if enabled
-    chapterSvg = ''
-    if hasChapters:
-        # Randomly chosen colors, could probably be changed to reflect average speeds or something similar
-        colors = ['#FF6B6B', '#4ECDC4', '#45B7D1', '#FFA07A', '#98D8C8', '#F7DC6F', '#BB8FCE', '#85C1E2']
-        durationMs = fullOps.durationMs or firstScript.actualDuration * 1000
-        chapterY = chapterYPosition
-        graphWidth = fullOps.width - fullOps.iconWidth - (fullOps.iconSpacing if fullOps.iconWidth > 0 else 0)
-        xOffset = SVG_PADDING + fullOps.iconWidth + (fullOps.iconSpacing if fullOps.iconWidth > 0 else 0)
-
-        chapterRects = []
-        textHalos = []
-        textElements = []
-
-        # Helper function to convert time string to milliseconds
-        def timeToMs(timeStr: str) -> float:
-            parts = timeStr.split(':')
-            hours = int(parts[0])
-            minutes = int(parts[1])
-            seconds = float(parts[2])
-            return (hours * 3600 + minutes * 60 + seconds) * 1000
-
-        # Build chapter elements
-        for idx, chapter in enumerate(firstScript.metadata.chapters):
-            startMs = getattr(chapter, 'startAt', None) or timeToMs(getattr(chapter, 'startTime', '0:0:0'))
-            endMs = getattr(chapter, 'endAt', None) or timeToMs(getattr(chapter, 'endTime', '0:0:0'))
-
-            startX = (startMs / durationMs) * graphWidth + xOffset
-            endX = (endMs / durationMs) * graphWidth + xOffset
-            chapterWidth = endX - startX
-            color = colors[idx % len(colors)]
-
-            chapterRects.append(
-                f'    <rect x="{round_val(startX)}" y="{chapterY}" width="{round_val(chapterWidth)}" height="{fullOps.chapterHeight}" fill="{color}" opacity="0.8" rx="2" ry="2"/>'
-            )
-
-            # Only render chapter name text if the chapter is wide enough
-            if chapterWidth > 30:
-                textX = round_val(startX + chapterWidth / 2)
-                textY = round_val(chapterY + fullOps.chapterHeight / 2 + 3)
-                fontSize = round_val(fullOps.chapterHeight * 0.7)
-
-                textHalos.append(
-                    f'      <text x="{textX}" y="{textY}" font-size="{fontSize}px" font-family="{fullOps.font}" text-anchor="middle" font-weight="bold">{textToSvgText(chapter.name)}</text>'
-                )
-                textElements.append(
-                    f'    <text x="{textX}" y="{textY}" font-size="{fontSize}px" font-family="{fullOps.font}" text-anchor="middle" font-weight="bold">{textToSvgText(chapter.name)}</text>'
-                )
-
-        halo_group = ''
-        if textHalos:
-            halo_group = f'''    <g stroke="white" opacity="0.5" paint-order="stroke fill markers" stroke-width="3" stroke-dasharray="none" stroke-linejoin="round" fill="transparent">
-{chr(10).join(textHalos)}
-    </g>
-'''
-
-        chapterSvg = f'''  <g id="chapters">
-{chr(10).join(chapterRects)}
-{halo_group}{chr(10).join(textElements)}
-  </g>
-'''
-        
-        # Add chapter height to total SVG height only if chapters exist and are at bottom
-        if hasChapters and not chaptersAtTop:
-            y += chapterOffset
-
     return f'''<svg class="funsvg" width="{round_val(fullOps.width)}" height="{round_val(y)}" xmlns="http://www.w3.org/2000/svg"
     font-size="{round_val(fullOps.titleHeight * 0.8)}px" font-family="{fullOps.font}"
 >
-{chapterSvg}{chr(10).join(pieces)}
+{chr(10).join(pieces)}
 </svg>'''
 
 
@@ -419,7 +504,7 @@ def toSvgG(
 ) -> str:
     """
     Creates an SVG group (g) element for a single Funscript with complete visualization.
-    Includes background, graph lines, titles, statistics, axis labels, and borders.
+    Includes background, graph lines, titles, statistics, axis labels, chapters, and borders.
     This is the core rendering function for individual script visualization.
     """
     title = ops.title
@@ -441,6 +526,8 @@ def toSvgG(
 
     isSecondaryAxis = ctx.get('isSecondaryAxis', False)
     isForHandy = ctx.get('isForHandy', False)
+    chapterBarHeight = ctx.get('chapterBarHeight', 0)
+    chapters = ctx.get('chapters', [])
     iconSpacing = 0 if iconWidth == 0 else ops.iconSpacing
 
     titleText = ''
@@ -508,12 +595,12 @@ def toSvgG(
     xx = XX()
 
     if (titleText and titleSeparateLine is not False and
-        textToSvgLength(titleText, f"{proportionalFontSize}px {font}") > xx.textWidth()):
+            measure_text(titleText, proportionalFontSize, font) > xx.textWidth()):
         useSeparateLine[0] = True
 
     if (titleText and titleEllipsis and
-        textToSvgLength(titleText, f"{proportionalFontSize}px {font}") > xx.textWidth()):
-        titleText = truncateTextWithEllipsis(titleText, xx.textWidth(), f"{proportionalFontSize}px {font}")
+            measure_text(titleText, proportionalFontSize, font) > xx.textWidth()):
+        titleText = truncateTextWithEllipsis(titleText, xx.textWidth(), proportionalFontSize, font)
 
     if useSeparateLine[0]:
         ctx['onDoubleTitle']()
@@ -530,9 +617,18 @@ def toSvgG(
         titleText += '::bad'
         iconText = '!!!'
 
-    # Define y positions for key SVG elements
+    # Define y positions for key SVG elements. Chapter bar (if any) is
+    # reserved at the top of this block; everything else is offset below it.
     class YY:
-        top = 0  # Top of SVG
+        chapterTop = 0
+
+        @staticmethod
+        def chapterBottom() -> float:
+            return chapterBarHeight
+
+        @staticmethod
+        def top() -> float:
+            return YY.chapterBottom()
 
         @staticmethod
         def titleExtra() -> float:
@@ -540,7 +636,7 @@ def toSvgG(
 
         @staticmethod
         def titleBottom() -> float:
-            return round_val(titleHeight + YY.titleExtra())
+            return round_val(YY.top() + titleHeight + YY.titleExtra())
 
         @staticmethod
         def graphTop() -> float:
@@ -548,21 +644,23 @@ def toSvgG(
 
         @staticmethod
         def svgBottom() -> float:
-            return round_val(height + YY.titleExtra())
+            return round_val(YY.top() + height + YY.titleExtra())
 
         @staticmethod
         def iconText() -> float:
-            return round_val((YY.top + YY.svgBottom()) / 2 + 4 + YY.titleExtra() / 2)
+            return round_val((YY.top() + YY.svgBottom()) / 2 + 4 + YY.titleExtra() / 2)
 
-        titleText = round_val(titleHeight * 0.75)
+        @staticmethod
+        def titleText() -> float:
+            return round_val(YY.top() + titleHeight * 0.75)
 
         @staticmethod
         def statLabelText() -> float:
-            return round_val(titleHeight * 0.35 + YY.titleExtra())
+            return round_val(YY.top() + titleHeight * 0.35 + YY.titleExtra())
 
         @staticmethod
         def statValueText() -> float:
-            return round_val(titleHeight * 0.92 + YY.titleExtra())
+            return round_val(YY.top() + titleHeight * 0.92 + YY.titleExtra())
 
     yy = YY()
 
@@ -578,20 +676,20 @@ def toSvgG(
     ]
 
     if iconWidth > 0:
-        lines_list.append(f'    <rect class="funsvg-bg-axis-drop" x="0" y="{yy.top}" width="{xx.iconEnd}" height="{yy.svgBottom() - yy.top}" fill="#ccc" opacity="{round_val(graphOpacity * 1.5)}"></rect>')
+        lines_list.append(f'    <rect class="funsvg-bg-axis-drop" x="0" y="{yy.top()}" width="{xx.iconEnd}" height="{yy.svgBottom() - yy.top()}" fill="#ccc" opacity="{round_val(graphOpacity * 1.5)}"></rect>')
 
     lines_list.extend([
-        f'    <rect class="funsvg-bg-title-drop" x="{xx.titleStart}" width="{xx.graphWidth}" height="{yy.titleBottom()}" fill="#ccc" opacity="{round_val(graphOpacity * 1.5)}"></rect>',
+        f'    <rect class="funsvg-bg-title-drop" x="{xx.titleStart}" y="{yy.top()}" width="{xx.graphWidth}" height="{yy.titleBottom() - yy.top()}" fill="#ccc" opacity="{round_val(graphOpacity * 1.5)}"></rect>',
     ])
 
     if iconWidth > 0:
-        lines_list.append(f'    <rect class="funsvg-bg-axis" x="0" y="{yy.top}" width="{xx.iconEnd}" height="{yy.svgBottom() - yy.top}" fill="{iconColor}" opacity="{iconOpacity}"></rect>')
+        lines_list.append(f'    <rect class="funsvg-bg-axis" x="0" y="{yy.top()}" width="{xx.iconEnd}" height="{yy.svgBottom() - yy.top()}" fill="{iconColor}" opacity="{iconOpacity}"></rect>')
 
     titleFill = iconColor if solidTitleBackground else f'url(#{bgGradientId})'
     titleOp = round_val(iconOpacity if solidTitleBackground else titleOpacity)
 
     lines_list.extend([
-        f'    <rect class="funsvg-bg-title" x="{xx.titleStart}" width="{xx.graphWidth}" height="{yy.titleBottom()}" fill="{titleFill}" opacity="{titleOp}"></rect>',
+        f'    <rect class="funsvg-bg-title" x="{xx.titleStart}" y="{yy.top()}" width="{xx.graphWidth}" height="{yy.titleBottom() - yy.top()}" fill="{titleFill}" opacity="{titleOp}"></rect>',
         f'    <rect class="funsvg-bg-graph" x="{xx.titleStart}" width="{xx.graphWidth}" y="{yy.graphTop()}" height="{graphHeight}" fill="url(#{bgGradientId})" opacity="{round_val(graphOpacity)}"></rect>',
         '  </g>',
         '',
@@ -609,7 +707,7 @@ def toSvgG(
 
     if ops.halo:
         lines_list.append('    <g class="funsvg-titles-halo" stroke="white" opacity="0.5" paint-order="stroke fill markers" stroke-width="3" stroke-dasharray="none" stroke-linejoin="round" fill="transparent">')
-        lines_list.append(f'      <text class="funsvg-title-halo" x="{xx.titleText()}" y="{yy.titleText}"> {textToSvgText(titleText)} </text>')
+        lines_list.append(f'      <text class="funsvg-title-halo" x="{xx.titleText()}" y="{yy.titleText()}"> {textToSvgText(titleText)} </text>')
 
         for i, (k, v) in enumerate(reversed(list(stats.items()))):
             lines_list.append(f'      <text class="funsvg-stat-label-halo" x="{xx.statText(i)}" y="{yy.statLabelText()}" font-weight="bold" font-size="{statLabelFontSize}px" text-anchor="end"> {k} </text>')
@@ -620,16 +718,17 @@ def toSvgG(
     if iconWidth > 0:
         lines_list.append(f'    <text class="funsvg-axis" x="{xx.iconText()}" y="{yy.iconText()}" font-size="{round_val(max(12, iconWidth * 0.75))}px" font-family="{iconFont}" text-anchor="middle" dominant-baseline="middle"> {textToSvgText(iconText)} </text>')
 
-    lines_list.append(f'    <text class="funsvg-title" x="{xx.titleText()}" y="{yy.titleText}"> {textToSvgText(titleText)} </text>')
+    lines_list.append(f'    <text class="funsvg-title" x="{xx.titleText()}" y="{yy.titleText()}"> {textToSvgText(titleText)} </text>')
 
     for i, (k, v) in enumerate(reversed(list(stats.items()))):
         lines_list.append(f'    <text class="funsvg-stat-label" x="{xx.statText(i)}" y="{yy.statLabelText()}" font-weight="bold" font-size="{statLabelFontSize}px" text-anchor="end"> {k} </text>')
         lines_list.append(f'    <text class="funsvg-stat-value" x="{xx.statText(i)}" y="{yy.statValueText()}" font-weight="bold" font-size="{statValueFontSize}px" text-anchor="end"> {v} </text>')
 
-    lines_list.extend([
-        '  </g>',
-        '</g>',
-    ])
+    lines_list.append('  </g>')
+
+    lines_list.extend(renderChapters(chapters, ops, chapterBarHeight))
+
+    lines_list.append('</g>')
 
     return '\n'.join(lines_list)
 
