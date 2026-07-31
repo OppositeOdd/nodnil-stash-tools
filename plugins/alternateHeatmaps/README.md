@@ -44,6 +44,11 @@ Replaces default Stash heatmaps with more detailed versions and adds support for
 - Heatmap appears in scrubber and below player automatically
 - Position indicator tracks playback, this is a bug fix found in default stash.
 
+**Regenerate one scene on demand:**
+- `runPluginOperation` mode `regenerate_scene` — `{ sceneId }`. Used by
+  `funscriptSceneTab`'s "Regenerate Heatmap" button. Unlike the batch task,
+  this always overwrites the scene's existing heatmap rather than skipping it.
+
 **Generation Logic:**
 1. Queries all interactive scenes in Stash
 2. For each scene with at least one `.funscript` file:

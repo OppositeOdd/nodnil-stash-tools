@@ -33,7 +33,8 @@ from funscript_utils import (  # noqa: E402
     query_interactive_scenes,
     merge_funscripts,
     load_plugin_settings,
-    save_plugin_setting
+    save_plugin_setting,
+    resolve_scene_file_info
 )
 
 sys.path.insert(
@@ -263,7 +264,8 @@ def generate_heatmaps_with_variants(
     oshash: str,
     heatmap_dir: str,
     show_chapters: bool = True,
-    support_variants: bool = False
+    support_variants: bool = False,
+    scene_id: str = ""
 ) -> bool:
     directory = os.path.dirname(base_path)
     base_name = os.path.basename(base_path)
@@ -274,7 +276,7 @@ def generate_heatmaps_with_variants(
     os.makedirs(oshash_dir, exist_ok=True)
 
     if not support_variants:
-        return generate_heatmap(base_path, oshash, heatmap_dir, show_chapters)
+        return generate_heatmap(scene_id, base_path, oshash, {'showChapters': show_chapters}, heatmap_dir)
 
     variants, axis_scripts = find_script_variants_and_axes(directory, base_name_no_ext)
 
@@ -404,6 +406,37 @@ def generate_heatmaps_with_variants(
     return False
 
 
+def regenerate_scene(scene_id: str, settings: Dict, heatmap_dir: str, server_connection: Dict):
+    """
+    Regenerate heatmaps for a single scene on demand (invoked via
+    runPluginOperation, not the generate_all batch task), always
+    overwriting any existing heatmap for that scene rather than skipping it.
+    """
+    file_info = resolve_scene_file_info(scene_id, server_connection)
+    if not file_info or not file_info.get('oshash'):
+        return None, "Scene not found or has no oshash"
+
+    base_path = os.path.splitext(file_info['path'])[0]
+    oshash = file_info['oshash']
+
+    try:
+        success = generate_heatmaps_with_variants(
+            base_path,
+            oshash,
+            heatmap_dir,
+            settings.get('showChapters', True),
+            settings.get('supportMultipleScriptVersions', False),
+            scene_id
+        )
+    except Exception as e:
+        return None, f"Heatmap generation failed: {e}"
+
+    if not success:
+        return None, "No funscript data found to generate heatmaps from"
+
+    return {"oshash": oshash, "regenerated": True}, None
+
+
 def main():
     """
     Main entry point for heatmap generation tasks.
@@ -450,7 +483,7 @@ def main():
         }
         settings = load_plugin_settings(server_connection, 'alternateHeatmaps', default_settings)
 
-        if settings.get('regenerateHeatmaps', False):
+        if mode == 'generate_all' and settings.get('regenerateHeatmaps', False):
             log("Regenerate Heatmaps enabled — clearing existing heatmaps...")
             for entry in os.listdir(heatmap_dir):
                 entry_path = os.path.join(heatmap_dir, entry)
@@ -511,7 +544,8 @@ def main():
                     oshash,
                     heatmap_dir,
                     settings['showChapters'],
-                    settings.get('supportMultipleScriptVersions', False)
+                    settings.get('supportMultipleScriptVersions', False),
+                    scene_id
                 )
 
                 if success:
@@ -536,6 +570,9 @@ def main():
                 "output": summary,
                 "error": None
             })
+        elif mode == 'regenerate_scene':
+            output, error = regenerate_scene(args.get('sceneId'), settings, heatmap_dir, server_connection)
+            write_stdout({"output": output, "error": error})
         else:
             write_stdout({
                 "output": None,
