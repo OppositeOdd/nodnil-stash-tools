@@ -74,7 +74,9 @@ Eroscripts requires authentication cookies to access forum content.
 
 **Option 2: curl Method (Recommended for stability)**
 
-Browser cookies refresh frequently and may expire within hours. For stable cookies, use curl:
+Browser cookies refresh frequently and may expire within hours. For stable cookies, use curl.
+
+> ⚠️ **Two-factor authentication (2FA):** Eroscripts now supports/requires 2FA on many accounts. If 2FA is enabled on yours, a plain username+password login will not complete - you must also submit a current TOTP code from your authenticator app as a *second* login request. The script below handles this. If your account doesn't have 2FA enabled, the extra TOTP step is simply skipped.
 
 ```bash
 # Install jq for JSON parsing (if not already installed)
@@ -83,6 +85,10 @@ sudo apt update && sudo apt install -y jq
 # Set your credentials
 export EROSCRIPTS_USER='your_username'
 export EROSCRIPTS_PASS='your_password'
+export EROSCRIPTS_TOTP='123456'   # current code from your authenticator app - only
+                                   # needed if 2FA is enabled on your account. TOTP
+                                   # codes expire every 30s, so generate a fresh one
+                                   # and run this script immediately after.
 
 # Configure variables
 CK="eroscripts_cookies.txt"
@@ -90,10 +96,9 @@ BASE="https://discuss.eroscripts.com"
 UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
 
 # Get CSRF token
-curl -s -c "$CK" -b "$CK" -A "$UA" "$BASE/session/csrf.json" | jq -r '.csrf' | tee csrf.txt
-CSRF=$(cat csrf.txt)
+CSRF=$(curl -s -c "$CK" -b "$CK" -A "$UA" "$BASE/session/csrf.json" | jq -r '.csrf')
 
-# Login to get session cookies
+# Attempt login with username + password
 curl -s -c "$CK" -b "$CK" -A "$UA" \
   -H "Referer: $BASE/login" \
   -H "Origin: $BASE" \
@@ -101,10 +106,24 @@ curl -s -c "$CK" -b "$CK" -A "$UA" \
   -H "X-CSRF-Token: $CSRF" \
   -H "Content-Type: application/json" \
   --data-binary "{\"login\":\"$EROSCRIPTS_USER\",\"password\":\"$EROSCRIPTS_PASS\"}" \
-  "$BASE/session" | tee login_resp.json
+  "$BASE/session" | tee login_resp.json | jq .
 
-# View login response
-jq . login_resp.json
+# --- If your account has 2FA enabled, the login above only gets you partway ---
+# --- authenticated. Refresh the CSRF token and resubmit with the TOTP code. ---
+# --- Skip this block entirely if your account has no 2FA.                  ---
+
+CSRF=$(curl -s -c "$CK" -b "$CK" -A "$UA" "$BASE/session/csrf.json" | jq -r '.csrf')
+
+curl -s -c "$CK" -b "$CK" -A "$UA" \
+  -H "Referer: $BASE/login" \
+  -H "Origin: $BASE" \
+  -H "X-Requested-With: XMLHttpRequest" \
+  -H "X-CSRF-Token: $CSRF" \
+  -H "Content-Type: application/json" \
+  --data-binary "{\"login\":\"$EROSCRIPTS_USER\",\"password\":\"$EROSCRIPTS_PASS\",\"second_factor_token\":\"$EROSCRIPTS_TOTP\",\"second_factor_method\":1}" \
+  "$BASE/session" | tee totp_resp.json | jq .
+
+# --- End 2FA block ---
 
 # Verify login was successful (prints your username)
 curl -s -c "$CK" -b "$CK" -A "$UA" "$BASE/session/current.json" | jq -r '.current_user.username'
@@ -113,6 +132,8 @@ curl -s -c "$CK" -b "$CK" -A "$UA" "$BASE/session/current.json" | jq -r '.curren
 cat "$CK" | grep _forum_session
 cat "$CK" | grep _t
 ```
+
+If the TOTP submission fails, your code most likely expired before the request went out - generate a fresh code and re-run just the 2FA block (the CSRF refresh + the second `curl` call).
 
 #### Adding Cookies to the Scraper
 
@@ -181,6 +202,9 @@ Common settings include:
 **Problem:** "Access Denied" errors
 - **Solution:** Verify your cookies are correctly formatted in `eroscripts.yml` (no extra spaces or brackets)
 
+**Problem:** Login response shows an error about a second factor / TOTP
+- **Solution:** Your account has 2FA enabled. Make sure you ran the 2FA block in the curl method with a fresh TOTP code (they expire every 30s) and a freshly refreshed CSRF token
+
 ### Fandom Issues
 
 **Problem:** Wiki not supported
@@ -207,5 +231,6 @@ Common settings include:
 
 - Eroscripts cookies from regular browsers may expire frequently due to VPN usage or cache clearing
 - The curl method provides more stable cookies for Eroscripts
+- If 2FA is enabled on your account, TOTP codes are single-use and expire every 30s - generate one right before running the login script rather than ahead of time
 - Fandom scraper supports performer and group scraping from various wiki platforms
 - Both scrapers respect rate limits and site terms of service
