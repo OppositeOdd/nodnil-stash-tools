@@ -17,19 +17,19 @@ about animation content. It focuses on identifying animators/studios and relevan
 content details from forum posts.
 """
 
-def clean_animator_name(name: str) -> str:
-    """Sanitizes animator names by removing HTML, extra spaces, and brackets."""
-    name = re.sub(r'<[^>]+>', '', name)
-    name = name.strip('[]() \t\n\r')
-    return name
+# Domains that should never be treated as "the content's own" URLs.
+FORUM_DOMAINS = {'discuss.eroscripts.com', 'eroscripts-discourse.eroscripts.com'}
+SUPPORT_DOMAINS = {'patreon.com', 'www.patreon.com', 'ko-fi.com', 'www.ko-fi.com', 'buymeacoffee.com', 'www.buymeacoffee.com'}
 
-def validate_animator(name: str, original_poster: str) -> bool:
-    """
-    Validates potential animator names by checking:
-    - Not empty or too short
-    - Not same as the original poster
-    - Not a URL
-    """
+
+def clean_studio_name(name: str) -> str:
+    """Sanitizes a candidate studio/animator name: strips HTML and wrapping brackets."""
+    name = re.sub(r'<[^>]+>', '', name)
+    return name.strip('[]() \t\n\r')
+
+
+def validate_studio(name: str, original_poster: str) -> bool:
+    """A candidate studio name must be non-trivial, not the poster's own name, and not a URL."""
     if not name or len(name) < 2:
         return False
     if name.lower() == original_poster.lower():
@@ -38,197 +38,183 @@ def validate_animator(name: str, original_poster: str) -> bool:
         return False
     return True
 
-def format_title_for_stash(title: str, animator: Optional[str] = None) -> str:
+
+def format_title_for_stash(title: str, studio: Optional[str] = None) -> str:
     """
-    Format title according to Stash preferences:
-    1. Remove brackets/parentheses and their contents: (), [], {}, "", ''
-    2. Replace + and & with "and"
-    3. Remove special characters like @, #
-    4. Add animator name in brackets at the beginning if provided
-    
+    Clean a raw topic title for Stash: drop bracketed/parenthesized annotations
+    (category tags, quality markers, etc.), normalize +/& to "and", and prefix
+    with "[Studio]" once the studio is known.
+
     Example:
         "[SeventyFive] Belle + Ellen Joe (Suggested)" -> "[SeventyFive] Belle and Ellen Joe"
     """
-    # Step 1: Remove brackets/parentheses and everything inside them
-    # Match (), [], {}, "", '' and their contents
-    title = re.sub(r'\([^)]*\)', '', title)  # Remove (...)
-    title = re.sub(r'\[[^\]]*\]', '', title)  # Remove [...]
-    title = re.sub(r'\{[^}]*\}', '', title)  # Remove {...}
-    title = re.sub(r'"[^"]*"', '', title)    # Remove "..."
-    title = re.sub(r"'[^']*'", '', title)    # Remove '...'
-    
-    # Step 2: Replace + and & with "and"
+    title = re.sub(r'\([^)]*\)', '', title)
+    title = re.sub(r'\[[^\]]*\]', '', title)
+    title = re.sub(r'\{[^}]*\}', '', title)
+    title = re.sub(r'"[^"]*"', '', title)
+    title = re.sub(r"'[^']*'", '', title)
+
     title = re.sub(r'\s*\+\s*', ' and ', title)
     title = re.sub(r'\s*&\s*', ' and ', title)
-    
-    # Step 3: Remove other special characters but keep alphanumeric, spaces, and hyphens
     title = re.sub(r'[@#]', '', title)
-    
-    # Clean up extra whitespace
     title = re.sub(r'\s+', ' ', title).strip()
-    
-    # Step 4: Add animator name in brackets at the beginning if provided
-    if animator:
-        # Remove any existing animator prefix if it's already there
-        title = title.strip()
-        # Add the animator in brackets
-        title = f"[{animator}] {title}"
-    
+
+    if studio:
+        # Drop a trailing "by <Studio>" credit, e.g. raw title "Scene by Zoanna" ->
+        # "Scene", so it isn't duplicated once the "[Studio]" prefix goes back on.
+        title = re.sub(rf'\s*\bby\s+{re.escape(studio)}\s*$', '', title, flags=re.IGNORECASE).strip()
+        title = f"[{studio}] {title}"
+
     return title
 
-def extract_animator_from_description(description: str) -> Optional[str]:
+
+def extract_studio_from_title(title: str, topic_tags: List[str]) -> Optional[str]:
     """
-    Primary animator extraction method (highest priority).
-    Searches for explicit animator credits in post descriptions using common patterns.
+    Looks for a leading "[Studio] Title" / "(Studio) Title" credit - the
+    dominant convention on this forum. Rejects candidates that are actually
+    one of the topic's own category tags (e.g. "(multi-axis)"), which is a
+    common false positive: posters often lead with a tag-like annotation
+    rather than a real credit.
     """
+    match = re.match(r'[\[\(](.*?)[\]\)]', title)
+    if not match:
+        return None
+    candidate = match.group(1).strip()
+    tag_slugs = {t.lower().replace(' ', '-') for t in topic_tags}
+    if candidate.lower().replace(' ', '-') in tag_slugs:
+        return None
+    return candidate
+
+
+def strip_html_tags(html: str) -> str:
+    text = re.sub(r'<[^>]+>', ' ', html)
+    return re.sub(r'\s+', ' ', text).strip()
+
+
+def extract_studio_from_description(description_html: str) -> Optional[str]:
+    """
+    Looks for an explicit credit line in the post body, e.g. 'Animator: X' or
+    'Origin X'. Matches against tag-stripped text, since labels and their
+    values are often split across HTML elements (e.g. 'Origin<br><a>Name</a>').
+    """
+    text = strip_html_tags(description_html)
     patterns = [
         r'Animator[:\s]+([^\."\n\]]+)',
         r'Animation (?:made )?by[:\s]+([^\."\n\]]+)',
         r'Created by[:\s]+([^\."\n\]]+)',
         r'Made by[:\s]+([^\."\n\]]+)',
-        r'Animator[:\s]+\[(.*?)\]',
-        r'Animation by[:\s]+\[(.*?)\]',
-        r'Created by[:\s]+\[(.*?)\]',
-        r'Made by[:\s]+\[(.*?)\]',
+        r'Origin[:\s]+([^\|"\n\]]+)',
         r'Support the creator[:\s]+([^\."\n\]]+)',
-        r'Support the creator[:\s]+\[(.*?)\]'
     ]
-    
     for pattern in patterns:
-        matches = re.finditer(pattern, description, re.IGNORECASE)
-        for match in matches:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
             return match.group(1).strip()
     return None
 
-def extract_animator_from_title(title: str) -> Optional[str]:
-    """
-    Secondary animator extraction method.
-    Looks for names in brackets/parentheses at the start or end of titles.
-    """
-    start_match = re.match(r'[\[\(](.*?)[\]\)]', title)
-    if start_match:
-        return start_match.group(1).strip()
-    
-    end_match = re.search(r'[\[\(](.*?)[\]\)]$', title)
-    if end_match:
-        return end_match.group(1).strip()
-    
-    return None
 
-def extract_animator_from_links(links: List[str]) -> Optional[str]:
+def extract_studio_from_links(links: List[str]) -> Optional[str]:
     """
-    Tertiary animator extraction method.
-    Extracts usernames from common support platform URLs.
+    Last resort: pull a creator name from a Patreon/Ko-fi/BuyMeACoffee link.
+    The creator's own name is always the *last* path segment - Patreon in
+    particular varies its URL shape ("/c/name", "/cw/name", or just "/name").
     """
-    support_domains = ['patreon.com', 'ko-fi.com', 'buymeacoffee.com']
     for link in links:
         parsed = urlparse(link)
-        if parsed.netloc.lower() in support_domains:
+        if parsed.netloc.lower() in SUPPORT_DOMAINS:
             path_parts = [p for p in parsed.path.split('/') if p]
             if path_parts:
-                return path_parts[0]
+                return path_parts[-1]
     return None
 
-def extract_animator(title: str, description: str, links: List[str], original_poster: str) -> Optional[str]:
-    """
-    Orchestrates animator extraction using multiple methods in priority order.
-    Returns the first valid animator name found or None if no valid candidates.
-    """
-    methods = [
-        lambda: extract_animator_from_description(description),
-        lambda: extract_animator_from_title(title),
-        lambda: extract_animator_from_links(links)
+
+def extract_studio(title: str, description_html: str, links: List[str], topic_tags: List[str], original_poster: str) -> Optional[str]:
+    """Orchestrates studio extraction: title credit first (most reliable on this forum), then body text, then support links."""
+    candidates = [
+        lambda: extract_studio_from_title(title, topic_tags),
+        lambda: extract_studio_from_description(description_html),
+        lambda: extract_studio_from_links(links),
     ]
-    
-    for method in methods:
-        candidate = method()
-        if candidate:
-            clean_name = clean_animator_name(candidate)
-            if validate_animator(clean_name, original_poster):
-                return clean_name
-    
+
+    for get_candidate in candidates:
+        candidate = get_candidate()
+        if not candidate:
+            continue
+        cleaned = clean_studio_name(candidate)
+        if validate_studio(cleaned, original_poster):
+            return cleaned
+
     return None
+
+
+def collect_content_urls(topic_url: Optional[str], links: List[str]) -> List[str]:
+    """
+    Builds the scene's URL list: the topic itself, plus any direct content
+    links found in the post (video hosts, file hosts). Excludes in-page
+    anchors, relative Discourse paths (uploads, user mentions), other forum
+    topics, and generic creator support pages (Patreon/Ko-fi/BuyMeACoffee) -
+    those describe the creator, not this specific piece of content.
+    """
+    urls = [topic_url] if topic_url else []
+    seen = set(urls)
+
+    for link in links:
+        if link in seen or link.startswith('#'):
+            continue
+        parsed = urlparse(link)
+        if not parsed.scheme or not parsed.netloc:
+            continue
+        domain = parsed.netloc.lower()
+        if domain in FORUM_DOMAINS or domain in SUPPORT_DOMAINS:
+            continue
+        urls.append(link)
+        seen.add(link)
+
+    return urls
+
+ANIMATION_TAGS = {"animation", "cgi", "hentai"}
+
 
 def parse_eroscripts_json(json_data: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Main parsing function for Eroscripts forum JSON data.
-    Processes forum posts to extract animation metadata, focusing on:
-    - Basic post metadata (title, tags)
-    - Animation content detection
-    - Animator/studio identification
-    - Post content and engagement metrics
+    Extracts what Stash actually needs from an Eroscripts topic JSON: the
+    title, tags, studio/director credits, first-post links (for the URL
+    list), first-post HTML (for the cover-image scan), and post date.
     """
-    result = {
-        "title": "",
-        "tags": [],
-        "description": "",
-        "posts": [],
-        "details": {},
-        "studio": None  # Will hold the animator name
-    }
-    
-    # Basic metadata
-    result["title"] = json_data.get("fancy_title", "") or json_data.get("title", "")
-    result["tags"] = json_data.get("tags", [])
-    result["studio"] = None  # Initialize studio as None
-    
-    # Define animation-related tags
-    ANIMATION_TAGS = {"animation", "cgi", "hentai"}
-    
-    # Check if any animation-related tags are present (case-insensitive)
-    post_tags_lower = {tag.lower() for tag in result["tags"]}
-    is_animated = bool(ANIMATION_TAGS & post_tags_lower)  # Check for intersection
-    
-    # Only process animator/studio if animation-related tag is present
-    if is_animated:
-        # Get first post content for animator extraction
-        posts = json_data.get("post_stream", {}).get("posts", [])
-        if posts:
-            first_post = posts[0]
-            first_post_content = first_post.get("cooked", "")
-            original_poster = first_post.get("username", "")
-            
-            # Extract links from first post
-            first_post_links = re.findall(r'href=["\'](.*?)["\']', first_post_content)
-            
-            # Try to extract animator
-            animator = extract_animator(
-                result["title"],
-                first_post_content,
-                first_post_links,
-                original_poster
-            )
-            result["studio"] = animator
-    
-    # Process posts if available
     posts = json_data.get("post_stream", {}).get("posts", [])
-    if posts:
-        # First post is typically the main content
-        first_post = posts[0]
-        result["description"] = first_post.get("cooked", "")  # HTML content
-        result["details"].update({
-            "created_at": first_post.get("created_at"),
-            "updated_at": first_post.get("updated_at"),
-            "author": first_post.get("username"),
-            "post_number": first_post.get("post_number"),
-            "like_count": first_post.get("like_count")
-        })
+    first_post = posts[0] if posts else {}
+    first_post_html = first_post.get("cooked", "")
+    original_poster = first_post.get("username", "")
 
-        def extract_links(html: str) -> List[str]:
-            # Find all href links in the HTML
-            return re.findall(r'href=["\"](.*?)["\"]', html)
+    # `title` is the plain, correctly-decoded string; `fancy_title` carries
+    # unescaped HTML entities (e.g. "&rsquo;") meant for HTML rendering.
+    title = json_data.get("title", "") or json_data.get("fancy_title", "")
 
-        # Store processed versions of all posts, including links
-        result["posts"] = [{
-            "content": post.get("cooked", ""),
-            "author": post.get("username", ""),
-            "created_at": post.get("created_at"),
-            "post_number": post.get("post_number"),
-            "like_count": post.get("like_count", 0),
-            "links": extract_links(post.get("cooked", ""))
-        } for post in posts]
-    
-    return result
+    # Discourse returns tags as a list of {id, name, slug} objects; normalize
+    # to plain names so downstream code (which expects strings) still works.
+    tags = [
+        (t.get("name", "") if isinstance(t, dict) else t)
+        for t in json_data.get("tags", [])
+    ]
+
+    links = re.findall(r'href=["\'](.*?)["\']', first_post_html)
+
+    studio = None
+    is_animated = bool(ANIMATION_TAGS & {t.lower() for t in tags})
+    if is_animated:
+        studio = extract_studio(title, first_post_html, links, tags, original_poster)
+
+    director = first_post.get("name") or first_post.get("username") or None
+
+    return {
+        "title": title,
+        "tags": tags,
+        "studio": studio,
+        "director": director,
+        "created_at": first_post.get("created_at"),
+        "links": links,
+        "post_html": first_post_html,
+    }
 
 def save_processed_data(data: Dict[str, Any], output_dir: str = "processed_scripts") -> str:
     """
@@ -251,130 +237,73 @@ def save_processed_data(data: Dict[str, Any], output_dir: str = "processed_scrip
     return str(filepath)
 
 
+def find_cover_image(post_html: str) -> Optional[str]:
+    """Picks the first non-chrome '/original/' image in the post as the cover."""
+    exclude_patterns = [
+        '/avatar/', '/user_avatar/', '/letter_avatar/', '/emoji/',
+        '/uploads/default/original/1x/', '/uploads/default/original/2x/',
+    ]
+    img_urls = re.findall(r'<img[^>]+src=["\']([^"\']+)["\']', post_html)
+    candidates = [u for u in img_urls if '/original/' in u.lower()]
+    valid = [u for u in candidates if not any(p in u.lower() for p in exclude_patterns)]
+
+    chosen = (valid or candidates or img_urls[:1])
+    chosen = chosen[0] if chosen else None
+    if chosen and chosen.startswith(('http://', 'https://')):
+        return chosen
+    return None
+
+
+def strip_leading_bracket(text: str) -> str:
+    return re.sub(r'^[\[\(][^\]\)]*[\]\)]\s*', '', text).strip()
+
+
 def to_stash_scene(processed: Dict[str, Any], source_url: Optional[str] = None) -> Dict[str, Any]:
-    """
-    Map internal processed structure to Stash scene object schema.
-    Returns a dict matching the fields Stash expects for a scene fragment.
-    """
-
-    import mimetypes
-    import tempfile
-    import shutil
-    from pathlib import Path
-
-    def download_image(url: str) -> str:
-        """
-        Download image from URL and save to a temp file. No conversion is performed.
-        Returns local file path to the image, or empty string on failure.
-        """
-        try:
-            import requests
-        except ImportError:
-            return ""
-        resp = requests.get(url, stream=True, timeout=15)
-        if resp.status_code != 200:
-            return ""
-        content_type = resp.headers.get('content-type', '')
-        ext = mimetypes.guess_extension(content_type) or Path(url).suffix
-        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-            shutil.copyfileobj(resp.raw, tmp)
-            tmp_path = tmp.name
-        return tmp_path
-
-    # Always use top-level 'image_url' if present
-    image_url = processed.get('image_url')
-    # Fallback: previous logic if image_url not found
-    if not image_url:
-        # Try thumbnails array (from topic JSON)
-        thumbs = processed.get('thumbnails')
-        if thumbs and isinstance(thumbs, list):
-            for thumb in thumbs:
-                url = thumb.get('url')
-                if url and url.startswith('http') and '/original/' in url:
-                    image_url = url
-                    break
-        # Fallback: first /original/ image in post content (excluding avatars/banners/emojis)
-        if not image_url:
-            thumbnail_url = None
-            posts = processed.get('posts', [])
-            if posts:
-                cooked = posts[0].get('content', '')
-                img_urls = re.findall(r'<img[^>]+src=["\']([^"\']+)["\']', cooked)
-                def is_valid_cover(url: str) -> bool:
-                    lowered = url.lower()
-                    if not '/original/' in lowered:
-                        return False
-                    exclude_patterns = [
-                        '/avatar/', '/user_avatar/', '/letter_avatar/', '/emoji/', '/uploads/default/original/1x/', '/uploads/default/original/2x/'
-                    ]
-                    return not any(p in lowered for p in exclude_patterns)
-                for url in img_urls:
-                    if is_valid_cover(url):
-                        thumbnail_url = url
-                        break
-                if not thumbnail_url:
-                    for url in img_urls:
-                        if '/original/' in url:
-                            thumbnail_url = url
-                            break
-                if not thumbnail_url and img_urls:
-                    thumbnail_url = img_urls[0]
-                if thumbnail_url and (thumbnail_url.startswith('http://') or thumbnail_url.startswith('https://')):
-                    image_url = thumbnail_url
-
-    # Format title with animator name
+    """Maps the parsed topic data to the ScrapedScene fields Stash expects."""
     raw_title = processed.get('title') or ''
-    animator = processed.get('studio')
-    formatted_title = format_title_for_stash(raw_title, animator)
+    studio = processed.get('studio')
+    director = processed.get('director')
 
-    # Title without animator (remove leading [animator] if present)
-    title_wo_animator = re.sub(r'^\[[^\]]+\]\s*', '', formatted_title).strip()
-
-    # Get original poster
-    original_poster = None
-    posts = processed.get('posts', [])
-    if posts:
-        original_poster = posts[0].get('author')
-
-    # Format description as requested
-    details_text = f"{title_wo_animator} created by {animator}. Scripted by {original_poster}"
+    formatted_title = format_title_for_stash(raw_title, studio)
+    # Details reuses whatever the Title ends up as, just without the "[Studio]" prefix.
+    details_base = strip_leading_bracket(formatted_title)
 
     scene: Dict[str, Any] = {
         "Title": formatted_title or None,
-        "Details": details_text or None,
     }
-    # Add cover image as 'Image' if available
+
+    if studio and director:
+        scene["Details"] = f"{details_base} created by {studio}. Scripted by {director}"
+    elif details_base:
+        scene["Details"] = details_base
+
+    image_url = find_cover_image(processed.get('post_html', ''))
     if image_url:
         scene['Image'] = image_url
 
-    # Date: attempt to parse created_at if present
-    created = processed.get('details', {}).get('created_at')
+    created = processed.get('created_at')
     if created:
         try:
-            # try to parse ISO-like timestamps
             dt = datetime.fromisoformat(created.replace('Z', '+00:00'))
             scene['Date'] = dt.date().isoformat()
         except Exception:
-            # leave Date unset if parse fails
-            pass
+            pass  # leave Date unset if parse fails
 
-    # Studio
-    if processed.get('studio'):
-        scene['Studio'] = {"Name": processed.get('studio')}
+    if studio:
+        scene['Studio'] = {"Name": studio}
 
-    # Tags -> list of {Name: tag} and always include 'Scripted'
-    tags = processed.get('tags') or []
-    # Ensure 'Scripted' is present (case-insensitive check)
-    existing_lower = {t.lower() for t in tags}
-    if 'scripted' not in existing_lower:
+    if director:
+        scene['Director'] = director
+
+    tags = list(processed.get('tags') or [])
+    if not any(t.lower() == 'scripted' for t in tags):
         tags.append('Scripted')
     scene['Tags'] = [{"Name": t} for t in tags]
 
-    # URL: Stash expects a simple string, not an array
-    if source_url:
-        scene['URL'] = source_url
+    urls = collect_content_urls(source_url, processed.get('links') or [])
+    if urls:
+        scene['Urls'] = urls
 
-    # Remove None values
     scene = {k: v for k, v in scene.items() if v is not None}
     return scene
 
