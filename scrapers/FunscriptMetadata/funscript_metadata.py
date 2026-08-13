@@ -15,23 +15,80 @@ import os
 import re
 import sys
 
-# scrapers/ and plugins/ are sibling directories under the Stash config root,
-# same relationship plugins already use to reach each other - just one
-# directory level deeper here (scrapers/FunscriptMetadata/ vs plugins/X/).
-_STASH_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, os.path.join(_STASH_ROOT, 'plugins', 'funUtil'))
-
-from funscript_utils import find_script_variants_and_axes, read_funscript_json  # noqa: E402
-from funlib_py import Funscript  # noqa: E402
-
 STUDIO_PATTERN = re.compile(
     r'Studio\s*:\s*(.+?)(?=\s*(?:Scripter|Animator|Creator|Director)\s*:|$)',
     re.IGNORECASE,
 )
 
+# Secondary motion-axis suffixes, e.g. "Scene.pitch.funscript" - these must be
+# excluded when looking for the default (primary) script variant below.
+AXIS_EXTENSIONS = [
+    "stroke", "L0", "surge", "L1", "sway",
+    "L2", "twist", "R0", "roll", "R1",
+    "pitch", "R2", "vib", "V0", "pump",
+    "V1", "valve", "suckManual", "A0", "suck",
+    "A1", "lube", "A2"
+]
+
 
 def log(message):
     print(message, file=sys.stderr, flush=True)
+
+
+def read_funscript_json(file_path):
+    try:
+        with open(file_path, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def extract_variant_suffix(filename, base_name):
+    if filename == f"{base_name}.funscript":
+        return ""
+
+    if not filename.startswith(base_name):
+        return None
+
+    suffix = filename[len(base_name):]
+
+    if suffix.startswith("."):
+        return None
+
+    if suffix.endswith(".funscript"):
+        return suffix[:-len(".funscript")]
+
+    return None
+
+
+def find_default_variant_path(directory, base_name):
+    """
+    Find the default (no-suffix) script variant for a scene, e.g.
+    "Scene.funscript" rather than "Scene (Intense).funscript". Axis scripts
+    like "Scene.pitch.funscript" are excluded from consideration.
+    """
+    try:
+        all_files = os.listdir(directory)
+    except OSError:
+        return None
+
+    for filename in all_files:
+        if not (filename.startswith(base_name) and filename.endswith('.funscript')):
+            continue
+        if '.max.funscript' in filename:
+            continue
+
+        is_axis = any(
+            filename == f"{base_name}.{axis}.funscript"
+            for axis in AXIS_EXTENSIONS
+        )
+        if is_axis:
+            continue
+
+        if extract_variant_suffix(filename, base_name) == "":
+            return os.path.join(directory, filename)
+
+    return None
 
 
 def clean_label_value(value):
@@ -55,11 +112,7 @@ def find_default_script_path(video_path):
     directory = os.path.dirname(base_path)
     base_name = os.path.basename(base_path)
 
-    variants, _axes = find_script_variants_and_axes(directory, base_name)
-    default_variant = variants.get('default')
-    if not default_variant:
-        return None
-    return default_variant['path']
+    return find_default_variant_path(directory, base_name)
 
 
 def build_scraped_scene(metadata):
@@ -117,12 +170,7 @@ def main():
         print(json.dumps({}))
         return
 
-    try:
-        metadata = Funscript(data).metadata.toJSON()
-    except Exception as e:
-        log(f'Error parsing funscript metadata: {e}')
-        print(json.dumps({}))
-        return
+    metadata = data.get('metadata') or {}
 
     log(f'Scraped metadata from {os.path.basename(script_path)}')
     print(json.dumps(build_scraped_scene(metadata)))
