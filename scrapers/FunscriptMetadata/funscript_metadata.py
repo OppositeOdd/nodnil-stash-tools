@@ -136,13 +136,30 @@ def build_scraped_scene(metadata):
     if performers:
         result['performers'] = performers
 
-    tags = [{'name': t} for t in (metadata.get('tags') or []) if t]
+    # tags is the script's own embedded tags; topic_tags (if present) is the
+    # eroscripts forum topic's tags, stamped in separately at download time -
+    # merge the two, case-insensitively deduped, favoring the script's own casing.
+    tags = [t for t in (metadata.get('tags') or []) if t]
+    existing_lower = {t.lower() for t in tags}
+    for t in (metadata.get('topic_tags') or []):
+        if t and t.lower() not in existing_lower:
+            tags.append(t)
+            existing_lower.add(t.lower())
     if tags:
-        result['tags'] = tags
+        result['tags'] = [{'name': t} for t in tags]
 
     studio_name = extract_studio_name(metadata.get('creator'))
     if studio_name:
         result['studio'] = {'name': studio_name}
+
+    # topic_creator is the forum post's author (not necessarily the animator
+    # credited above), matching how the eroscripts.py scraper treats the OP
+    # as Director rather than Studio.
+    if metadata.get('topic_creator'):
+        result['director'] = metadata['topic_creator']
+
+    if metadata.get('topic_date'):
+        result['date'] = metadata['topic_date']
 
     return result
 
